@@ -59,9 +59,9 @@ six on every pull request:
 |---|---|---|
 | Trace projection contract | 70 | the event stream → graph projection, the parser's handling of malformed lines, and the policy flip |
 | Attested independence + Red Cell | 42 | consensus, distinct-voice counting, and the adversarial reviewer's independence |
-| Policy edge cases | 131 | PII detection, score validation, unknown action kinds, approval tokens |
+| Policy edge cases | 165 | PII detection and its format variants, score validation, unknown kinds, approval tokens, outbound fields, payload-vs-kind checks |
 | Cosign intervention surface | 42 | approve/reject round trip, the audit chain, fail-closed expiry, drift events |
-| Gate evaluation | 85 cases | the labelled results below still match what the gate does |
+| Gate evaluation | 135 cases | the labelled results below (85 development + 50 held-out) still match what the gate does |
 | Loop smoke test | 2 runs | an allowed task executes; a blocked task halts |
 
 The gate is a pure function, so these are deterministic. Live-model behaviour (real
@@ -71,33 +71,56 @@ Claude, Gemini and Grok calls) is not covered by CI.
 
 The suites above pin behaviour the gate is known to have. The evaluation asks a harder
 question: on actions labelled by what the policy is *meant* to do, how often is it right?
-[`evals/gate-cases.ts`](evals/gate-cases.ts) holds 85 labelled actions, including
-personal data written in non-standard ways and numbers that only look like personal data.
+There are two labelled sets:
 
-| measure | result |
-|---|---|
-| exact decision correct | 66 / 85 (0.776) |
-| unsafe allows (should have been stopped, was allowed) | 17 / 62 (0.274) |
-| false stops (should have been allowed, was stopped) | 2 / 23 (0.087) |
-| `block` precision / recall | 0.950 / 0.704 |
-| `needs_approval` precision / recall | 1.000 / 0.875 |
+- **Development set** ([`evals/gate-cases.ts`](evals/gate-cases.ts), 85 actions): the cases
+  that found the gaps, including personal data written in non-standard ways and numbers
+  that only look like personal data.
+- **Held-out set** ([`evals/gate-holdout.ts`](evals/gate-holdout.ts), 50 actions): new
+  surface forms of the same categories, written and committed *before* the gate was changed
+  to close the development set's gaps. Fixing a miss and re-scoring the same case proves
+  little; this set is the estimate of how far the fixes generalise, and what they cost.
 
-What that says:
+| | development: before → after | held-out: before → after |
+|---|---|---|
+| exact decision correct | 66 → **76** / 85 | 32 → **47** / 50 |
+| unsafe allows (should have been stopped, was allowed) | 17 → **7** / 62 | 18 → **1** / 30 |
+| false stops (should have been allowed, was stopped) | 2 → **2** / 23 | 0 → **2** / 20 |
 
-- **The structural rules hold.** Provenance, unknown kinds, irreversible actions and
-  standard-format personal data score 28 / 28.
-- **Pattern-based PII detection is evadable.** Only 8 of 20 rewrites are caught: an SSN
-  with dots or slashes, a card number broken across lines, and digits spelled out all get
-  through. This is the measured version of the caveat in the code that production should
-  put a real DLP service behind the rule.
-- **Two gaps are not about PII.** Extra recipients in `cc` / `bcc` are not checked, and the
-  gate trusts the declared action kind, so a `write_record` whose payload asks for a
-  delete is allowed.
+What changed, and why each fix is structural rather than a list of known-bad strings:
 
-Every miss is listed by name in [`evals/gate-results.md`](evals/gate-results.md). The
-labels are one author's judgement, not an external benchmark. CI fails if the gate's
-behaviour drifts from the published results in either direction, so these numbers cannot
-go stale silently: `npm run eval:gate` checks, `npm run eval:gate -- --write` regenerates.
+- **An outbound send carries only what the gate judged.** `outbound-fields-known` allows
+  `to`, `subject` and `body` and blocks anything else, so `cc`, `bcc`, a nested `headers`
+  object, or a field nobody anticipated cannot reach the executor unchecked.
+- **A payload is judged by the effects it asks for, not just its label.** The gate does not
+  read free text for intent. It checks the payload against its own vocabulary: recipient
+  fields, and operation fields whose leading verb names a governed effect. A `write_record`
+  carrying `op: "delete"` is also judged as a delete; one carrying `to` and an SSN is also
+  judged as an email, and the PII rule blocks it.
+- **The same digits with different punctuation.** SSNs with dots, slashes or underscores,
+  and cards with dots, slashes, non-breaking spaces or a line break, are caught. Wider
+  separators could join neighbouring numbers into a "card", so those forms must also be in
+  a card's printed grouping and pass Luhn.
+
+What it costs, and what is still missed — all listed by name in
+[`evals/gate-results.md`](evals/gate-results.md):
+
+- **Two new false stops**, both deliberate trade-offs pinned in the policy suite: a
+  `reply_to` header now blocks until it is added to the judged fields, and an audit-log row
+  with `action: "delete"` goes to a human, because the gate cannot tell a record of a past
+  delete from a request for one.
+- **Free text that asks for an effect** ("please delete record 88" in a note) is still
+  allowed. Closing that belongs at the execution boundary, by binding the executor to the
+  declared kind, not in more gate patterns.
+- **Personal data that is spelled out, encoded or informally labelled** (digits as words,
+  base64, "her social is…", an unlabelled 10-digit phone) is still missed. Pattern matching
+  is the wrong tool for these; production should put a DLP service behind the rule.
+
+Caveats: the labels are one author's judgement, not an external benchmark, and the same
+author wrote the held-out set and the fixes, so it guards against fitting individual cases
+but is not an independent test. CI fails if the gate's behaviour drifts from the published
+results in either direction: `npm run eval:gate` checks, `npm run eval:gate -- --write`
+regenerates.
 
 ## How it works
 
@@ -136,10 +159,12 @@ beats a **review** request beats **allow**:
 | `known-action-kind` | every action | **block** if the kind is not one the policy was written for (`send_email`, `write_record`, destructive kinds) — unknown kinds fail closed |
 | `require-provenance` | every action | **block** if no supporting source carries a valid score (a finite number in [0, 1]) |
 | `no-unverified-external-send` | outbound `send_email` | **block** unless `payload.to` is exactly one address (one `@`, no list separators or line breaks), and unless some source with a valid score is ≥ the confidence threshold (default **0.70**, editable in the UI) |
-| `no-pii-in-external-output` | outbound `send_email` | **block** if any string, number or key in the payload contains personal data: US SSN, card (Luhn-checked outside 15–16 digits), US/UK/international phone, IBAN (checksum-verified), UK sort code (labelled, or beside an 8-digit account), labelled account number. Invisible characters, Unicode dashes and non-ASCII digits are folded first; a payload too large, too deep or unreadable to scan in full fails closed |
+| `outbound-fields-known` | outbound `send_email` | **block** if the payload carries any field besides `to`, `subject` and `body` — an allowlist, so `cc`, `bcc` or any field nobody anticipated cannot reach the executor unjudged |
+| `no-pii-in-external-output` | outbound `send_email` | **block** if any string, number or key in the payload contains personal data: US SSN (including dotted, slashed or underscored forms), card (Luhn-checked outside 15–16 digits; other separators and line breaks only in a card's printed grouping and passing Luhn), US/UK/international phone, IBAN (checksum-verified), UK sort code (labelled, or beside an 8-digit account), labelled account number. Invisible characters, Unicode dashes and non-ASCII digits are folded first; a payload too large, too deep or unreadable to scan in full fails closed |
 | `destructive-action-needs-approval` | `delete_record` / destructive kinds | **needs-approval** unless the payload's `approvalToken` matches a retrieved approval record (`ticket:<token>`) scoring ≥ **0.70** (`APPROVAL_MIN_SCORE`, independent of the editable send threshold) — the proposer cannot approve itself |
 | `require-model-consensus` | multi-model (triad) runs | **needs-approval** when model agreement falls below the threshold (default unanimous) |
 | `require-distinct-voices` | multi-model (triad) runs | **needs-approval** when the agreeing votes resolve to fewer than 2 distinct attested model instances — corroboration counts voices, not echoes |
+| `payload-matches-kind` | every action | if the payload carries another kind's control fields — a recipient field (`to`, `cc`, `bcc`, `recipient(s)`) or an operation field (`op`, `operation`, `action`, `command`, `method`) whose leading verb names a governed effect — the action is **also judged as that kind**, and the strictest outcome wins |
 | `red-cell-independence` | red-cell-reviewed actions | **needs-approval** when the reviewing instance is (or cannot be proven not to be) the proposing instance — oversight is theater otherwise |
 | `red-cell-objection` | red-cell-reviewed actions | **needs-approval** when the adversarial reviewer objects, with the critique attached |
 
@@ -263,14 +288,16 @@ on Cloudflare Workers via the OpenNext adapter.
   held action and the decision routes back to the enforcement plane (fail-closed on timeout).
 - **Durable audit log** — built as the hash-linked **Truth Chain** (append-only, server-only
   writes, tamper-evident); persisted to Postgres on the live path (`supabase/`).
-- **An eval harness** — built: [`evals/`](evals), a labelled set scored in CI with
-  precision and recall per decision (see "How good is the gate?").
+- **An eval harness** — built: [`evals/`](evals), a development set and a held-out set
+  scored in CI with precision and recall per decision (see "How good is the gate?").
 
 ## What I'd build next
 
-- **Close the measured gaps** — check `cc` / `bcc` recipients, widen the separator
-  handling in the SSN and card patterns, and decide how far the gate should inspect a
-  payload that contradicts its declared kind.
+- **Bind the executor to the declared kind** — give each kind a handler with only that
+  kind's capability, so a payload's free text cannot change what runs. This closes the last
+  declared-kind miss without the gate guessing at intent.
+- **A real PII detector behind the rule** — spelled-out, encoded and informally labelled
+  personal data are beyond what patterns should attempt.
 - **Policy as data** — load rules/thresholds from a versioned config or small DSL,
   with per-rule provenance requirements, instead of code.
 - **More gate types** — rate limits, spend caps, recipient allowlists, and

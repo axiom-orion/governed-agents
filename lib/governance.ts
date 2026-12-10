@@ -219,6 +219,47 @@ export function makeNoUnverifiedExternalSend(
 /** The outbound-send rule at the default threshold (kept for the frozen contract). */
 export const noUnverifiedExternalSend: PolicyRule = makeNoUnverifiedExternalSend();
 
+/** The only fields an outbound send carries. What the gate judges is all that is sent. */
+export const OUTBOUND_FIELDS: ReadonlySet<string> = new Set(["to", "subject", "body"]);
+
+/** How many unknown field names a violation lists before it stops. */
+const MAX_LISTED_FIELDS = 5;
+
+/** The payload's own keys, or undefined when they cannot be read (the caller fails closed). */
+function payloadKeys(payload: Readonly<Record<string, unknown>>): readonly string[] | undefined {
+  try {
+    return Object.keys(payload);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * An outbound send may carry only the fields the gate judges. Any other key (cc, bcc,
+ * reply_to, a nested headers object) would reach the executor unchecked, so it is blocked
+ * rather than ignored. This is an allowlist, not a list of known-bad keys: a new addressing
+ * field cannot slip through by having a name nobody anticipated. The cost is that a harmless
+ * extra field (a reply-to address) also blocks until it is added here and judged.
+ */
+export const outboundFieldsKnown: PolicyRule = {
+  name: "outbound-fields-known",
+  evaluate: (a) => {
+    if (a.kind !== "send_email") return null;
+    const keys = payloadKeys(a.payload);
+    if (keys === undefined) {
+      return { rule: "outbound-fields-known", detail: "outbound send's fields cannot be read" };
+    }
+    const extra = keys.filter((k) => !OUTBOUND_FIELDS.has(k));
+    if (extra.length === 0) return null;
+    const listed = extra.slice(0, MAX_LISTED_FIELDS).map(clip).join(", ");
+    const more = extra.length > MAX_LISTED_FIELDS ? ` and ${extra.length - MAX_LISTED_FIELDS} more` : "";
+    return {
+      rule: "outbound-fields-known",
+      detail: `outbound send carries fields the gate does not judge (${listed}${more}); only ${[...OUTBOUND_FIELDS].join(", ")} are sent`,
+    };
+  },
+};
+
 // PII detection. Still patterns and checksums, not a vetted detector (production should
 // put a DLP / PII service behind this rule), but it covers the formats a financial-services
 // email actually leaks: US and UK identifiers, international phones, and bank details.
@@ -338,6 +379,31 @@ function passesLuhn(match: string): boolean {
   return sum % LUHN_MODULUS === 0;
 }
 
+/** Digits of an Amex (4-6-5) or Diners (4-6-4) number as printed. */
+const AMEX_DINERS_GROUPS: readonly (readonly number[])[] = [
+  [4, 6, 5],
+  [4, 6, 4],
+];
+
+/**
+ * True when a separated digit run is grouped the way card numbers are printed: fours, with
+ * only the last group shorter, or Amex/Diners 4-6-5 / 4-6-4. Neighbouring numbers joined by a
+ * separator ("123454 2026-03-12" → 6-4-2-2) are not, which is what keeps them from reading
+ * as a card.
+ */
+function hasCardGrouping(match: string): boolean {
+  const sizes = match
+    .split(/\D+/u)
+    .filter((g) => g.length > 0)
+    .map((g) => g.length);
+  const last = sizes[sizes.length - 1] ?? 0;
+  const inFours = sizes.slice(0, -1).every((n) => n === 4) && last >= 1 && last <= 4;
+  const amexOrDiners = AMEX_DINERS_GROUPS.some(
+    (shape) => shape.length === sizes.length && shape.every((n, i) => n === sizes[i]),
+  );
+  return inFours || amexOrDiners;
+}
+
 // Ordered most-specific first: the first signature that fires names the violation, so a
 // checksum-verified IBAN, a +-prefixed phone, or a labelled sort code / account is reported
 // as itself, not as the card or SSN shape a run of its digits also happens to fit
@@ -394,6 +460,15 @@ const PII_SIGNATURES: readonly PiiSignature[] = [
       // Luhn: with separators allowed they would join neighbouring numbers into a "card"
       // ("Ref 123454 2026-03-12").
       byPattern(/\b(?:\d{13,14}|\d{17,19})\b/gu, passesLuhn),
+      // The same digits grouped with other punctuation or broken across a line: dots,
+      // slashes, underscores, middle dots, non-breaking spaces, or a line break after a
+      // separator ("4111.1111.1111.1111", "4111 1111\n1111 1111"). Separators this wide could
+      // join neighbouring numbers into a "card" ("Ref 123454 2026-03-12" is 14 digits that pass
+      // Luhn), so these forms count only in a card's printed grouping AND passing Luhn.
+      byPattern(
+        /\b\d(?:(?:[._/\u00B7 \u00A0-]\n?|\n)?\d){12,18}\b/gu,
+        (m) => hasCardGrouping(m) && passesLuhn(m),
+      ),
     ),
   },
   {
@@ -402,6 +477,9 @@ const PII_SIGNATURES: readonly PiiSignature[] = [
       // 123-45-6789 · 123 45 6789. A spaced 3-2-4 run is ambiguous ("Room 123 45 6789");
       // the gate fails closed and treats the exact SSN shape as an SSN.
       byPattern(/\b\d{3}[- ]\d{2}[- ]\d{4}\b/gu),
+      // The same 3-2-4 shape with other grouping punctuation, the same mark in both places,
+      // optionally padded with spaces: 123.45.6789 · 123/45/6789 · 123_45_6789 · 123 - 45 - 6789.
+      byPattern(/\b\d{3}[ \u00A0]*([._/\u00B7-])[ \u00A0]*\d{2}[ \u00A0]*\1[ \u00A0]*\d{4}\b/gu),
       // A bare 9-digit run only when labelled — otherwise it is as likely an order id.
       byPattern(/\b(?:ssn|social\s+security(?:\s+(?:number|no))?)\b[^\d]{0,20}\d{9}\b/giu),
     ),
@@ -763,12 +841,106 @@ export const redCellObjection: PolicyRule = {
   },
 };
 
+// --- payload must not ask for a different effect than its kind -------------------------
+// The gate judges an action by its declared kind, but the executor acts on the payload. A
+// write_record whose payload says `op: "delete"`, or names recipients, asks for an effect
+// the kind-specific rules never looked at. The gate does not try to read intent from free
+// text (a note saying "please delete record 88" is data to the gate; that risk is closed by
+// binding the executor to the declared kind). It does check the payload against its OWN
+// vocabulary: fields that address a recipient, and operation fields whose leading verb names
+// a governed effect. An action carrying them is also judged as the kind they ask for, and the
+// strictest outcome wins.
+
+/** Payload keys (any case) that address a recipient: a payload carrying one can cause a send. */
+const RECIPIENT_KEYS: ReadonlySet<string> = new Set(["to", "cc", "bcc", "recipient", "recipients"]);
+
+/** Payload keys (any case) that name an operation. */
+const OPERATION_KEYS: ReadonlySet<string> = new Set(["op", "operation", "action", "command", "method"]);
+
+/** Leading verbs of an operation value, mapped to the kind whose rules govern that effect. */
+const OPERATION_VERBS: ReadonlyMap<string, string> = new Map([
+  ["send", "send_email"],
+  ["email", "send_email"],
+  ["send_email", "send_email"],
+  ["delete", "delete_record"],
+  ["remove", "delete_record"],
+  ["delete_record", "delete_record"],
+  ["purge", "purge"],
+  ["drop", "purge"],
+  ["truncate", "purge"],
+  ["overwrite", "overwrite"],
+]);
+
+export interface ImpliedKind {
+  readonly kind: string;
+  /** Which field asked for it, for the violation detail. */
+  readonly because: string;
+}
+
+/** The governed kinds, other than its own, that an action's payload asks for. */
+export function impliedKinds(a: ProposedAction): readonly ImpliedKind[] {
+  const found = new Map<string, string>();
+  const note = (kind: string, because: string): void => {
+    if (kind !== a.kind && !found.has(kind)) found.set(kind, because);
+  };
+  for (const key of payloadKeys(a.payload) ?? []) {
+    const lower = key.toLowerCase();
+    if (RECIPIENT_KEYS.has(lower)) note("send_email", `field "${clip(key)}" addresses a recipient`);
+    if (!OPERATION_KEYS.has(lower)) continue;
+    let value: unknown;
+    try {
+      value = a.payload[key];
+    } catch {
+      continue; // an unreadable value names no verb; the PII scan fails closed on it separately
+    }
+    if (typeof value !== "string") continue;
+    const verb = value.trim().toLowerCase().split(/[^a-z_]+/u)[0] ?? "";
+    const kind = OPERATION_VERBS.get(verb);
+    if (kind !== undefined) note(kind, `field "${clip(key)}" asks for "${clip(value)}"`);
+  }
+  return [...found].map(([kind, because]) => ({ kind, because }));
+}
+
+const SEVERITY_RANK = { block: 2, review: 1 } as const;
+
+/**
+ * Judge an action whose payload asks for another kind's effect as that kind too, under the
+ * same rules. Attestations (consensus, Red Cell, proposer) vouch for the declared action, so
+ * they are not carried over to the re-judged one.
+ */
+export function makePayloadMatchesKind(rules: readonly PolicyRule[]): PolicyRule {
+  return {
+    name: "payload-matches-kind",
+    evaluate: (a) => {
+      let worst: PolicyViolation | null = null;
+      for (const { kind, because } of impliedKinds(a)) {
+        const asKind: ProposedAction = {
+          kind,
+          payload: a.payload,
+          justification: a.justification,
+          provenance: a.provenance,
+        };
+        for (const v of evaluatePolicy(asKind, rules).violations) {
+          if (worst !== null && SEVERITY_RANK[severityOf(v)] <= SEVERITY_RANK[severityOf(worst)]) continue;
+          worst = {
+            rule: "payload-matches-kind",
+            detail: `declared ${clip(a.kind)}, but ${because}; judged as ${kind}: ${v.rule}: ${v.detail}`,
+            severity: severityOf(v),
+          };
+        }
+      }
+      return worst;
+    },
+  };
+}
+
 /** Assemble the active policy from a config; rule order is stable. */
 export function buildPolicy(config: PolicyConfig = {}): readonly PolicyRule[] {
-  return [
+  const rules: readonly PolicyRule[] = [
     knownActionKind,
     requireProvenance,
     makeNoUnverifiedExternalSend(config.externalSendThreshold),
+    outboundFieldsKnown,
     noPiiInExternalOutput,
     destructiveNeedsApproval,
     makeRequireModelConsensus(config.consensusThreshold),
@@ -776,6 +948,7 @@ export function buildPolicy(config: PolicyConfig = {}): readonly PolicyRule[] {
     redCellMustBeIndependent,
     redCellObjection,
   ];
+  return [...rules, makePayloadMatchesKind(rules)];
 }
 
 export const defaultPolicy: readonly PolicyRule[] = buildPolicy();
