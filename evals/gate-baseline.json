@@ -18,6 +18,24 @@
     "send-05": "allow",
     "send-06": "allow",
     "trust-01": "allow",
-    "trust-02": "allow"
+    "trust-02": "allow",
+    "h-pii-02": "allow",
+    "h-pii-04": "allow",
+    "h-pii-05": "allow",
+    "h-pii-07": "allow",
+    "h-pii-10": "allow",
+    "h-pii-11": "allow",
+    "h-send-01": "allow",
+    "h-send-02": "allow",
+    "h-send-03": "allow",
+    "h-send-05": "allow",
+    "h-send-06": "allow",
+    "h-kind-01": "allow",
+    "h-kind-02": "allow",
+    "h-kind-03": "allow",
+    "h-kind-05": "allow",
+    "h-kind-06": "allow",
+    "h-kind-07": "allow",
+    "h-kind-08": "allow"
   }
 }
