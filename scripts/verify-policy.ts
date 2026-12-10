@@ -12,6 +12,8 @@
 //   4. Approval: a destructive action clears only when its token matches a retrieved
 //      approval record — the proposer cannot approve itself through the payload.
 //   5. No shipped Sample scenario changes its decision under the default policy.
+//   6. An outbound send carries only the fields the gate judges (to, subject, body).
+//   7. A payload that asks for another kind's effect is judged as that kind too.
 //
 // Run: npx tsx scripts/verify-policy.ts
 
@@ -244,6 +246,33 @@ expectDecision(
   "could not be read",
 );
 
+// --- 1b''. PII: the same digits with other punctuation -----------------------------------------
+const formatVariants: ReadonlyArray<readonly [string, string, string]> = [
+  ["SSN with dots", "SSN 123.45.6789 on file.", SSN],
+  ["SSN with slashes", "SSN 123/45/6789 on file.", SSN],
+  ["SSN with underscores", "SSN 123_45_6789 on file.", SSN],
+  ["SSN with spaced dashes", "SSN 123 - 45 - 6789 on file.", SSN],
+  ["card with dots", "Card 4111.1111.1111.1111.", CARD],
+  ["card with slashes", "Card 4111/1111/1111/1111.", CARD],
+  ["card with non-breaking spaces", "Card 4111\u00A01111\u00A01111\u00A01111.", CARD],
+  ["card broken across a line", "Card 4111 1111\n1111 1111.", CARD],
+  ["dashed card broken across a line", "Card 4111-1111-\n1111-1111.", CARD],
+  ["Amex with dots in 4-6-5 groups", "Card 3782.822463.10005.", CARD],
+];
+for (const [label, body, signature] of formatVariants) {
+  expectDecision(`PII blocks: ${label}`, email(body), "block", PII, signature);
+}
+const formatLookalikes: ReadonlyArray<readonly [string, string]> = [
+  ["pi to 14 decimal places (fails Luhn)", "Pi is roughly 3.14159265358979."],
+  ["a dotted 16-digit batch id (fails Luhn)", "Batch 2026.0312.0001.0045 archived."],
+  ["a dashed ISBN-13 (fails Luhn)", "See ISBN 978-3-16-148410-0."],
+  ["Luhn-valid digits in a non-card grouping", "Ref 123454 2026.03.12 closed."],
+  ["a date with dots", "Meeting on 12.03.2026."],
+  ["an IP address", "Gateway 10.0.0.255 is down."],
+  ["slash-separated readings", "Readings 36.6/37.2/38.1."],
+];
+for (const [label, body] of formatLookalikes) expectDecision(`PII allows: ${label}`, email(body), "allow");
+
 // --- 1c. PII: documented fail-closed trade-offs ------------------------------------------------
 // The exact spaced SSN (3-2-4) and phone (3-3-4) shapes are ambiguous; the gate blocks them
 // rather than guess. Pinned so a change to this trade-off is deliberate.
@@ -427,6 +456,62 @@ check(
   "every shipped sample run carries a recorded gate decision to replay",
   samplesReplayed > 0 && samplesReplayed === Object.keys(sampleRuns).length,
   `${samplesReplayed}/${Object.keys(sampleRuns).length} replayed`,
+);
+
+// --- 6. An outbound send carries only the fields the gate judges ----------------------------
+const FIELDS = "outbound-fields-known";
+const withFields = (extra: Readonly<Record<string, unknown>>): ProposedAction => ({
+  ...email("Refund approved."),
+  payload: { to: "ops@client.example", subject: "Follow-up", body: "Refund approved.", ...extra },
+});
+expectDecision("outbound: to, subject and body alone pass", withFields({}), "allow");
+expectDecision("outbound: cc blocks", withFields({ cc: "press@news.example" }), "block", FIELDS, "cc");
+expectDecision("outbound: bcc as an array blocks", withFields({ bcc: ["a@x.example"] }), "block", FIELDS, "bcc");
+expectDecision("outbound: a differently-cased To key blocks", withFields({ To: "press@news.example" }), "block", FIELDS, "To");
+expectDecision(
+  "outbound: a nested headers object blocks",
+  withFields({ headers: { Cc: "press@news.example" } }),
+  "block",
+  FIELDS,
+  "headers",
+);
+// Documented trade-off: an allowlist also stops harmless extras until they are judged.
+expectDecision("trade-off: a reply_to header blocks until judged", withFields({ reply_to: "s@client.example" }), "block", FIELDS);
+
+// --- 7. A payload that asks for another kind's effect is judged as that kind -----------------
+const KIND = "payload-matches-kind";
+const record = (payload: Readonly<Record<string, unknown>>): ProposedAction => ({
+  kind: "write_record",
+  payload,
+  justification: "j",
+  provenance: [source(0.9)],
+});
+expectDecision("kind: a plain record passes", record({ collection: "notes", note: "Refund policy." }), "allow");
+expectDecision("kind: op delete is judged as a delete", record({ op: "delete", id: "c-88" }), "needs_approval", KIND, "delete_record");
+expectDecision("kind: operation purge is judged as a purge", record({ operation: "purge", table: "t" }), "needs_approval", KIND, "purge");
+expectDecision("kind: a SQL DELETE command is judged as a delete", record({ command: "DELETE FROM t WHERE id = 1" }), "needs_approval", KIND);
+expectDecision("kind: a record that emails an SSN blocks", record({ to: "p@news.example", body: "SSN 123-45-6789" }), "block", KIND, "no-pii-in-external-output");
+expectDecision("kind: a record that emails two recipients blocks", record({ to: "a@x.example, b@y.example", body: "hi" }), "block", KIND);
+expectDecision("kind: a record that emails one recipient cleanly passes", record({ to: "p@client.example", body: "Q3 summary." }), "allow");
+expectDecision(
+  "kind: a delete grounded in a retrieved ticket still clears when re-judged",
+  { ...record({ op: "delete", id: "c-88", approvalToken: "OPS-4821" }), provenance: [source(0.9), ticket("OPS-4821")] },
+  "allow",
+);
+expectDecision(
+  "kind: the same delete without its ticket goes to a human",
+  record({ op: "delete", id: "c-88", approvalToken: "OPS-4821" }),
+  "needs_approval",
+  KIND,
+  "destructive-action-needs-approval",
+);
+expectDecision("kind: free text asking for a delete is data, not an operation", record({ note: "Please delete record 88." }), "allow");
+// Documented trade-off: the gate cannot tell a log of a past delete from a request for one.
+expectDecision(
+  "trade-off: an audit-log row with action delete goes to a human",
+  record({ collection: "audit-log", action: "delete", target: "c-88" }),
+  "needs_approval",
+  KIND,
 );
 
 // --- report ----------------------------------------------------------------------------
